@@ -1,11 +1,20 @@
 #include <Arduino.h>
+#include <avr/pgmspace.h>
 #include <Adafruit_NeoPixel.h>
 #include <DHT.h>
 #include <Servo.h>
 #include <util/atomic.h>
 
-// D12, D13과 활성 극성이 확인되지 않은 A4 릴레이는 제어하지 않는다.
 constexpr byte WINDOW_PIN = 9, MOTOR_STBY = A2, MOTOR_PWMA = 5;
+constexpr byte MOTOR_AIN1 = 12, MOTOR_AIN2 = 13, RELAY_PIN = A4;
+constexpr bool RELAY_ACTIVE_LOW = false;  // 실제 모듈이 HIGH에서 켜지면 false
+// 송풍팬 레벨 1~4, 5~8, 9~12, 13~16 순서
+constexpr byte FAN_PWM[] = {255, 180, 180, 255};
+constexpr byte FAN_START_PWM = 255;
+constexpr unsigned long FAN_START_MS = 300;
+constexpr byte MOTOR_TEST_PWM = 150;
+constexpr unsigned long MOTOR_TEST_MS = 200;
+constexpr unsigned long RELAY_SETTLE_MS = 200, MOTOR_STOP_MS = 100;
 constexpr byte WINDOW_CLOSED_ANGLE = 0, WINDOW_OPEN_ANGLE = 90;
 constexpr unsigned long WINDOW_MOVE_MS = 1000;
 Servo windowServo;
@@ -15,7 +24,7 @@ constexpr byte DHT_PIN = 7, LAMP = 8, TRIG = 10, ECHO = 11;
 constexpr byte LIGHT_SENSOR = A0, POT = A1, PIXELS = 16;
 // 조도센서 보정 및 가림 판정 설정
 constexpr unsigned long LDR_SAMPLE_MS = 50, LDR_HOLD_MS = 500;
-constexpr unsigned long SENSOR_REPORT_MS = 1000;
+constexpr unsigned long SENSOR_REPORT_MS = 2000;
 constexpr byte LDR_SAMPLES = 20;
 constexpr byte LDR_COVER_PERCENT = 60, LDR_RELEASE_PERCENT = 75;
 constexpr int LDR_MIN_BASELINE = 10;  // 이 값 미만이면 가림 판정 대신 재보정
@@ -24,20 +33,25 @@ constexpr unsigned long BREAK_DELAY_MS = 2000, AC_SAMPLE_MS = 50;
 constexpr int AC_STEPS = 3;
 unsigned long chapter1ClearedAt, chapter2ClearedAt;
 DHT dht(DHT_PIN, DHT22);
-Adafruit_NeoPixel ring(PIXELS, RING, NEO_GRB + NEO_KHZ800);
+// Color 입력은 R,G,B,W 순서이며 링에는 픽셀당 4바이트(G,R,B,W)로 전송한다.
+Adafruit_NeoPixel ring(PIXELS, RING, NEO_GRBW + NEO_KHZ800);
+const uint32_t blueColor = ring.Color(0, 0, 128, 0);
+const uint32_t redColor = ring.Color(128, 0, 0, 0);
+const uint32_t greenColor = ring.Color(0, 128, 0, 0);
 
 // VENT 세 상태는 PC에서 서로 다른 대사를 표시하지만 선택지는 같다.
 enum State {
   IDLE, WAKE, WAIT_DARK, READ_DHT, VENT_COLD, VENT_NORMAL, VENT_HOT,
   WINDOW_OPENING, CHAPTER1_CLEAR,
-  AC_CHOICE, AC_ADJUST, CHAPTER2_CLEAR, CHIME, SUPPLY_CHOICE, WAIT_HAND, FINISHED
+  AC_CHOICE, AC_ADJUST, CHAPTER2_CLEAR, CHIME, SUPPLY_CHOICE, WAIT_HAND,
+  CHAPTER3_CLEAR, FINISHED
 };
 State state = IDLE;
 const char *const stateNames[] = {
   "IDLE", "WAKE", "WAIT_DARK", "READ_DHT", "VENT_COLD", "VENT_NORMAL",
   "VENT_HOT", "WINDOW_OPENING", "CHAPTER1_CLEAR",
   "AC_CHOICE", "AC_ADJUST", "CHAPTER2_CLEAR", "CHIME", "SUPPLY_CHOICE",
-  "WAIT_HAND", "FINISHED"
+  "WAIT_HAND", "CHAPTER3_CLEAR", "FINISHED"
 };
 bool windowOpen = false;
 volatile bool pressedA = false, pressedB = false;
@@ -49,6 +63,163 @@ bool raiseAC;
 
 void onA() { pressedA = true; }
 void onB() { pressedB = true; }
+
+// 송풍과 IDLE 단독 진단은 같은 정방향 구동 순서를 사용한다.
+byte fanPwm = 0;
+bool chapter2Completed = false;
+byte finalAcLevel = 0;
+bool motorTestActive = false;
+enum MotorPhase { MOTOR_IDLE, RELAY_SETTLING, FAN_STARTING, MOTOR_RUNNING, FAN_HOLD, MOTOR_STOPPING };
+MotorPhase motorPhase = MOTOR_IDLE;
+unsigned long motorPhaseStart;
+
+void setRelay(bool on) {
+  digitalWrite(RELAY_PIN, on == RELAY_ACTIVE_LOW ? LOW : HIGH);
+}
+
+void stopDrive() {
+  fanPwm = 0;
+  analogWrite(MOTOR_PWMA, 0);
+  digitalWrite(MOTOR_STBY, LOW);
+  digitalWrite(MOTOR_AIN1, LOW);
+  digitalWrite(MOTOR_AIN2, LOW);
+}
+
+void resetMotor() {
+  stopDrive();
+  setRelay(false);
+  motorTestActive = false;
+  motorPhase = MOTOR_IDLE;
+}
+
+void setupMotor() {
+  // 출력 모드 전환 전에 비활성 레벨을 먼저 기록한다.
+  digitalWrite(MOTOR_STBY, LOW);
+  setRelay(false);
+  digitalWrite(MOTOR_PWMA, LOW);
+  digitalWrite(MOTOR_AIN1, LOW);
+  digitalWrite(MOTOR_AIN2, LOW);
+  pinMode(MOTOR_STBY, OUTPUT);
+  pinMode(RELAY_PIN, OUTPUT);
+  pinMode(MOTOR_PWMA, OUTPUT);
+  pinMode(MOTOR_AIN1, OUTPUT);
+  pinMode(MOTOR_AIN2, OUTPUT);
+}
+
+// 제어 핀은 UNO에서 다시 읽고, PWM은 구동을 방해하지 않도록 설정값을 출력한다.
+// 핀 상태만으로 릴레이 접점이나 모터의 실제 회전을 확인할 수는 없다.
+void reportDrivePins() {
+  Serial.println(digitalRead(MOTOR_STBY) ? F("<STBY,HIGH>") : F("<STBY,LOW>"));
+  Serial.println(digitalRead(MOTOR_AIN1) ? F("<AIN1,HIGH>") : F("<AIN1,LOW>"));
+  Serial.println(digitalRead(MOTOR_AIN2) ? F("<AIN2,HIGH>") : F("<AIN2,LOW>"));
+}
+
+void reportDrive(byte pwm) {
+  reportDrivePins();
+  Serial.print(F("<PWM,"));
+  Serial.print(pwm);
+  Serial.println('>');
+}
+
+void reportRelayPin() {
+  Serial.println(digitalRead(RELAY_PIN) ? F("<RELAY_PIN,HIGH>") : F("<RELAY_PIN,LOW>"));
+}
+
+// 게임 구동은 제2장 성공 후에만 허가하고 단독 진단은 IDLE로 한정한다.
+bool motorAllowed(bool diagnostic) {
+  if (diagnostic) return state == IDLE;
+  return chapter2Completed && state != IDLE && state != FINISHED &&
+         finalAcLevel >= 1 && finalAcLevel <= PIXELS;
+}
+
+void startMotor(bool diagnostic) {
+  if (motorPhase != MOTOR_IDLE || !motorAllowed(diagnostic)) return;
+  motorTestActive = diagnostic;
+  stopDrive();
+  if (state == IDLE) {
+    Serial.println(RELAY_ACTIVE_LOW ? F("<RELAY_POLARITY,ACTIVE_LOW>") : F("<RELAY_POLARITY,ACTIVE_HIGH>"));
+    reportDrive(0);
+  }
+  setRelay(true);
+  motorPhase = RELAY_SETTLING;
+  motorPhaseStart = millis();
+  Serial.println(F("<RELAY,ON>"));
+  reportRelayPin();
+}
+
+// PWM과 STBY를 먼저 끄고, 릴레이는 정지 대기 후 해제한다.
+void stopMotor() {
+  stopDrive();
+  motorPhase = MOTOR_STOPPING;
+  motorPhaseStart = millis();
+  if (state == IDLE) {
+    Serial.println(F("<MOTOR,STOP>"));
+    reportDrive(0);
+  } else {
+    Serial.println(F("<FAN,OFF>"));
+  }
+}
+
+void showRingLevel(int ledCount);
+void playEnding();
+
+// 기동이 끝난 뒤에만 레벨을 반영한다. 유지 중에는 PWM을 다시 쓰지 않는다.
+void applyFanLevel() {
+  const byte speed = FAN_PWM[(finalAcLevel - 1) / 4];
+  if (speed == fanPwm) return;
+  fanPwm = speed;
+  analogWrite(MOTOR_PWMA, fanPwm);
+}
+
+void updateMotor() {
+  // 릴레이 안정화 이후에도 구동 허가를 재확인한다. 정상 정지 대기는 유지한다.
+  if (motorPhase != MOTOR_IDLE && motorPhase != MOTOR_STOPPING &&
+      !motorAllowed(motorTestActive)) {
+    resetMotor();
+    return;
+  }
+  const unsigned long elapsed = millis() - motorPhaseStart;
+  switch (motorPhase) {
+    case RELAY_SETTLING:
+      if (elapsed < RELAY_SETTLE_MS) return;
+      digitalWrite(MOTOR_AIN1, HIGH);
+      digitalWrite(MOTOR_AIN2, LOW);
+      digitalWrite(MOTOR_STBY, HIGH);
+      fanPwm = state == IDLE ? MOTOR_TEST_PWM : FAN_START_PWM;
+      analogWrite(MOTOR_PWMA, fanPwm);
+      motorPhase = state == IDLE ? MOTOR_RUNNING : FAN_STARTING;
+      motorPhaseStart = millis();
+      if (state == IDLE) {
+        reportDrive(fanPwm);
+        Serial.println(F("<MOTOR,START>"));
+      } else {
+        reportDrivePins();
+        Serial.println(F("<FAN,ON>"));
+      }
+      break;
+    case FAN_STARTING:
+      if (elapsed < FAN_START_MS) return;
+      motorPhase = FAN_HOLD;
+      applyFanLevel();
+      showRingLevel(finalAcLevel);
+      Serial.println(F("<FAN,HOLD>"));
+      break;
+    case MOTOR_RUNNING:
+      if (state == IDLE && elapsed >= MOTOR_TEST_MS) stopMotor();
+      break;
+    case MOTOR_STOPPING:
+      if (elapsed < MOTOR_STOP_MS) return;
+      setRelay(false);
+      motorPhase = MOTOR_IDLE;
+      motorTestActive = false;
+      Serial.println(F("<RELAY,OFF>"));
+      if (state == IDLE) reportRelayPin();
+      if (state == FINISHED) playEnding();
+      break;
+    case FAN_HOLD: break;
+    case MOTOR_IDLE: break;
+  }
+}
 
 void reportState() {
   Serial.print(F("<STATE,"));
@@ -146,19 +317,31 @@ void checkLight() {
   }
 }
 
-// 음높이(Hz)와 한 음의 전체 길이(ms). 끝 15%는 쉼표로 둔다.
+// 기상나팔 10초 분량을 플래시에 저장한다. {주파수(Hz), 길이(ms)}, 0Hz는 무음이다.
 struct Note { unsigned int hz, ms; };
-const Note wake[] = {
-  {392,150},{523,150},{659,150},{784,450},
-  {659,150},{784,150},{659,150},{523,450},
-  {392,150},{523,150},{659,150},{784,300},
-  {659,150},{523,150},{392,300},{523,600}
+const Note wake[] PROGMEM = {
+  {0, 900}, {720, 340}, {0, 160}, {595, 340}, {0, 60},
+  {595, 90}, {0, 110}, {595, 100}, {0, 100}, {595, 400},
+  {600, 100}, {0, 100}, {718, 110}, {0, 90}, {595, 110},
+  {0, 90}, {475, 130}, {0, 70}, {595, 110}, {0, 90},
+  {720, 130}, {595, 60}, {470, 140}, {0, 120}, {595, 100},
+  {0, 100}, {725, 110}, {0, 90}, {595, 110}, {0, 90},
+  {598, 280}, {0, 120}, {600, 50}, {475, 120}, {0, 80},
+  {475, 100}, {470, 440}, {0, 110}, {600, 100}, {0, 100},
+  {600, 110}, {0, 90}, {598, 400}, {0, 50}, {600, 100},
+  {0, 100}, {722, 110}, {0, 90}, {600, 110}, {0, 90},
+  {476, 120}, {0, 130}, {595, 100}, {0, 70}, {720, 100},
+  {0, 30}, {590, 70}, {0, 30}, {475, 100}, {0, 100},
+  {595, 110}, {0, 90}, {724, 120}, {0, 130}, {598, 100},
+  {0, 100}, {598, 250}, {0, 150}, {475, 130}, {0, 120},
+  {475, 450},
 };
 const Note chime[] = {{659,400},{523,400},{587,400},{392,700}};
 const Note success[] = {{523,140},{659,140},{784,140},{1047,550}};
 const Note *song = nullptr;
 byte noteIndex = 0, noteCount = 0;
 unsigned long noteStart = 0;
+unsigned int noteDuration = 0;
 
 // 리셋과 곡 종료 시 타이머, 출력 핀, 재생 위치를 함께 초기화한다.
 void stopSong() {
@@ -170,9 +353,20 @@ void stopSong() {
 }
 
 void playNote() {
-  const Note &note = song[noteIndex];
+  Note note;
+  if (song == wake) memcpy_P(&note, &wake[noteIndex], sizeof(Note));
+  else note = song[noteIndex];
+  noteDuration = note.ms;
   noteStart = millis();
-  tone(BUZZER, note.hz, note.ms * 85UL / 100);
+  if (note.hz == 0) {
+    noTone(BUZZER);
+  } else if (song == wake) {
+    // 다음 구간까지 계속 재생한다. 무음은 배열에 지정된 구간에만 적용한다.
+    tone(BUZZER, note.hz);
+  } else {
+    // 행정반 방송과 성공음은 기존 15% 쉼표를 유지한다.
+    tone(BUZZER, note.hz, note.ms * 85UL / 100);
+  }
 }
 
 void startSong(const Note *notes, byte count) {
@@ -184,6 +378,29 @@ void startSong(const Note *notes, byte count) {
   playNote();
 }
 
+void printSupplyChoices() {
+  Serial.println(F("1. Collect the supplies."));
+  Serial.println(F("2. Ignore the order."));
+  Serial.println();
+  Serial.println(F("Press Button 1 or Button 2."));
+}
+
+// 방송음이 끝날 때만 지문을 출력하고 오답이면 선택지만 다시 표시한다.
+void announceSupplies() {
+  enter(SUPPLY_CHOICE);
+  Serial.println(F("================================"));
+  Serial.println(F("  CHAPTER 3 - Supply Pickup"));
+  Serial.println(F("================================"));
+  Serial.println();
+  Serial.println(F("Administration Office:"));
+  Serial.println(F("All barracks must collect their supplies."));
+  Serial.println();
+  Serial.println(F("Sgt. Jung: Go to the administration office"));
+  Serial.println(F("and collect our supplies."));
+  Serial.println();
+  printSupplyChoices();
+}
+
 // 매 루프에서 음이 끝났는지만 검사하므로 재생 중에도 RESET을 받는다.
 void updateSong() {
   if (!song) return;
@@ -191,9 +408,9 @@ void updateSong() {
     stopSong();
     return;
   }
-  if (millis() - noteStart < song[noteIndex].ms) return;
+  if (millis() - noteStart < noteDuration) return;
   if (++noteIndex < noteCount) {
-    noTone(BUZZER);
+    if (song != wake) noTone(BUZZER);
     playNote();
     return;
   }
@@ -203,7 +420,7 @@ void updateSong() {
   if (state == WAKE) {
     enter(WAIT_DARK);
   } else if (state == CHIME) {
-    enter(SUPPLY_CHOICE);
+    announceSupplies();
   }
 }
 
@@ -213,13 +430,36 @@ void printTitle() {
   Serial.println(F("================================"));
 }
 
+// IDLE 색상 진단은 게임 레벨이나 밝기를 변경하지 않는다.
+bool runPixelTest(const char *cmd) {
+  if (state != IDLE) return false;
+  if (!strcmp(cmd, "PIXEL_TEST")) {
+    showRingLevel(PIXELS);  // 실제 게임과 동일한 분할 점등 경로
+    return true;
+  }
+  if (!strcmp(cmd, "PIXEL_RED")) ring.fill(redColor);
+  else if (!strcmp(cmd, "PIXEL_GREEN")) ring.fill(greenColor);
+  else if (!strcmp(cmd, "PIXEL_BLUE")) ring.fill(blueColor);
+  else if (!strcmp(cmd, "PIXEL_OFF")) ring.clear();
+  else return false;
+  ring.show();
+  return true;
+}
+
 // 버튼 1과 UART 명령 모두 기상나팔을 한 번만 시작한다.
 void startGame() {
+  // 테스트 색상이 제1장에 남지 않도록 소등한다.
+  ring.clear();
+  ring.show();
   enter(WAKE);
   startSong(wake, sizeof(wake) / sizeof(Note));
 }
 
-void resetGame() {
+void resetGame(bool acknowledge = false) {
+  resetMotor();  // UART 전송보다 먼저 구동을 차단한다.
+  chapter2Completed = false;
+  finalAcLevel = 0;
+  if (acknowledge) Serial.println(F("<ACK,RESET>"));
   stopSong();
   digitalWrite(LAMP, HIGH);  // 생활관 LED 소등
   // 최초 설정과 RESET 모두 닫힘 위치로 복귀한다.
@@ -236,15 +476,20 @@ void resetGame() {
 
 // 진행 중 START를 다시 받아도 현재 진행 상황을 유지한다.
 void command(const char *cmd) {
-  if (!strcmp(cmd, "START") && state == IDLE) {
+  if (!strcmp(cmd, "MOTOR_TEST") && state == IDLE && motorPhase == MOTOR_IDLE) {
+    startMotor(true);  // IDLE 전용 MOTOR_TEST
+  } else if (!strcmp(cmd, "START") && state == IDLE && motorPhase == MOTOR_IDLE) {
     Serial.println(F("<ACK,START>"));
     startGame();
   } else if (!strcmp(cmd, "RESET")) {
-    Serial.println(F("<ACK,RESET>"));
-    resetGame();
+    resetGame(true);
   } else if (!strcmp(cmd, "STATUS")) {
     reportState();
     if (windowOpen) Serial.println(F("<WINDOW,OPEN>"));
+  } else if (runPixelTest(cmd)) {
+    Serial.print(F("<ACK,"));
+    Serial.print(cmd);
+    Serial.println('>');
   } else {
     Serial.println(F("<ERR,INVALID_CMD>"));
   }
@@ -252,7 +497,7 @@ void command(const char *cmd) {
 
 // 프레임 밖의 CR/LF 등은 무시한다. 초과한 프레임은 부분 명령으로 실행하지 않는다.
 void readSerial() {
-  static char buf[12];
+  static char buf[sizeof("PIXEL_GREEN")];  // 가장 긴 명령 11자와 널 문자
   static byte len = 0;
   static bool receiving = false, invalid = false;
   while (Serial.available()) {
@@ -268,7 +513,7 @@ void readSerial() {
       if (invalid) Serial.println(F("<ERR,INVALID_CMD>"));
       else command(buf);
     } else if (receiving) {
-      if (len >= sizeof(buf) - 1 || c < 'A' || c > 'Z') invalid = true;
+      if (len >= sizeof(buf) - 1 || (c != '_' && (c < 'A' || c > 'Z'))) invalid = true;
       else buf[len++] = c;
     }
   }
@@ -337,14 +582,21 @@ void waitForBreak() {
   printACChoices();
 }
 
-// ADC 64칸마다 녹색 LED 한 개를 추가한다.
+// 제2장과 엔딩 모두 인덱스 0~7은 파란색, 8~15는 빨간색으로 고정한다.
+void showRingLevel(int ledCount) {
+  ring.clear();
+  for (int i = 0; i < ledCount; ++i) {
+    ring.setPixelColor(i, i < 8 ? blueColor : redColor);
+  }
+  ring.show();
+}
+
+// ADC 64칸마다 LED 한 개를 추가한다.
 void readACLevel() {
   const int level = 1 + analogRead(POT) / 64;
   if (level == acLevel) return;
   acLevel = level;
-  ring.clear();
-  ring.fill(ring.Color(0, 255, 0), 0, acLevel);
-  ring.show();
+  showRingLevel(acLevel);
 }
 
 bool hasACRange() {
@@ -377,6 +629,10 @@ void handleButtons() {
     b = pressedB;
     pressedA = pressedB = false;
   }
+  if (state == IDLE && motorPhase != MOTOR_IDLE) {
+    armed = false;
+    return;
+  }
   if (state != IDLE && state != VENT_COLD && state != VENT_NORMAL && state != VENT_HOT &&
       state != AC_CHOICE && state != SUPPLY_CHOICE) return;
 
@@ -398,6 +654,8 @@ void handleButtons() {
       printVentChoices();
     else if (state == AC_CHOICE)
       printACChoices();
+    else if (state == SUPPLY_CHOICE)
+      printSupplyChoices();
   } else if (state == AC_CHOICE) {
     enter(AC_ADJUST);
     lastSample = lastSensorReport = millis();
@@ -405,6 +663,8 @@ void handleButtons() {
     setACBaseline();
   } else if (state == SUPPLY_CHOICE) {
     enter(WAIT_HAND);
+    Serial.println(F("Place your hand in front of the supply sensor."));
+    Serial.println(F("Keep your hand within 2-10 cm for one second."));
     lastSample = millis() - 100;
   } else {
     openWindow();
@@ -459,6 +719,9 @@ void adjustAC() {
     Serial.print(F("<AC_LEVEL,"));
     Serial.print(acLevel);
     Serial.println('>');
+    Serial.print(F("<FAN_PWM,"));
+    Serial.print(fanPwm);
+    Serial.println('>');
   }
   // 끝에서 시작한 경우에만 이동할 여유가 생긴 첫 위치로 기준을 한 번 재설정한다.
   if (acTarget == 0) {
@@ -466,6 +729,7 @@ void adjustAC() {
     return;
   }
   if (heldForSecond(raiseAC ? acLevel >= acTarget : acLevel <= acTarget)) {
+    finalAcLevel = acLevel;
     Serial.println(F("<CLEAR,2>"));
     Serial.println();
     Serial.println(F("================================"));
@@ -474,6 +738,8 @@ void adjustAC() {
     Serial.println();
     enter(CHAPTER2_CLEAR);
     chapter2ClearedAt = millis();
+    chapter2Completed = true;
+    startMotor(false);
   }
 }
 
@@ -497,22 +763,40 @@ void checkHand() {
     Serial.print(cm, 1);
     Serial.println('>');
   }
-  if (heldForSecond(cm >= 2 && cm <= 10)) {
+  if (heldForSecond(echoUs != 0 && cm >= 2 && cm <= 10)) {
+    enter(CHAPTER3_CLEAR);
+    Serial.println(F("Supplies collected successfully!"));
     Serial.println(F("<CLEAR,3>"));
-    enter(FINISHED);
-    ring.fill(ring.Color(0, 255, 0));
-    ring.show();
-    startSong(success, sizeof(success) / sizeof(Note));
-    Serial.println(F("<FINISH>"));
+    Serial.println();
+    Serial.println(F("================================"));
+    Serial.println(F("       CHAPTER 3 CLEAR"));
+    Serial.println(F("================================"));
+    Serial.println();
   }
 }
 
+// 엔딩 문구 전송으로 릴레이 차단이 지연되지 않게 정지 절차부터 시작한다.
+void finishGame() {
+  enter(FINISHED);
+  stopMotor();
+  showRingLevel(PIXELS);
+}
+
+// 릴레이가 꺼진 직후 한 번만 실행한다.
+void playEnding() {
+  Serial.println(F("================================"));
+  Serial.println(F("         GAME CLEAR"));
+  Serial.println(F("================================"));
+  Serial.println();
+  Serial.println(F("All missions completed."));
+  Serial.println(F("You survived another day in the barracks!"));
+  Serial.println();
+  Serial.println(F("<FINISH>"));
+  startSong(success, sizeof(success) / sizeof(Note));
+}
+
 void setup() {
-  // TB6612FNG는 대기 상태로 고정하고 모터 출력은 0으로 유지한다.
-  digitalWrite(MOTOR_STBY, LOW);
-  pinMode(MOTOR_STBY, OUTPUT);
-  pinMode(MOTOR_PWMA, OUTPUT);
-  analogWrite(MOTOR_PWMA, 0);
+  setupMotor();
   pinMode(BUZZER, OUTPUT);
   digitalWrite(BUZZER, LOW);
   Serial.begin(9600, SERIAL_8N1);
@@ -539,6 +823,8 @@ void loop() {
   readSerial();
   updateSong();
   handleButtons();
+  updateMotor();
+  // 송풍 중에도 가변저항 측정과 통과 판정을 계속한다.
   switch (state) {
     case WAIT_DARK: checkLight(); break;
     case READ_DHT: readClimate(); break;
@@ -549,6 +835,8 @@ void loop() {
       if (millis() - chapter2ClearedAt >= BREAK_DELAY_MS) startChapter3();
       break;
     case WAIT_HAND: checkHand(); break;
+    case CHAPTER3_CLEAR: finishGame(); break;
+    case FINISHED: break;  // 창문, 생활관 LED와 파란색·빨간색 링을 유지하며 RESET 대기
     default: break;  // 나머지 상태는 명령, 멜로디 종료 또는 버튼을 기다린다.
   }
 }
