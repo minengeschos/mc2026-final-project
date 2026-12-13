@@ -5,6 +5,7 @@
 #include <Servo.h>
 #include <util/atomic.h>
 
+
 constexpr byte WINDOW_PIN = 9, MOTOR_STBY = A2, MOTOR_PWMA = 5;
 constexpr byte MOTOR_AIN1 = 12, MOTOR_AIN2 = 13, RELAY_PIN = A4;
 constexpr bool RELAY_ACTIVE_LOW = false;  // 실제 모듈이 HIGH에서 켜지면 false
@@ -12,10 +13,8 @@ constexpr bool RELAY_ACTIVE_LOW = false;  // 실제 모듈이 HIGH에서 켜지�
 constexpr byte FAN_PWM[] = {255, 180, 180, 255};
 constexpr byte FAN_START_PWM = 255;
 constexpr unsigned long FAN_START_MS = 300;
-constexpr byte MOTOR_TEST_PWM = 150;
-constexpr unsigned long MOTOR_TEST_MS = 200;
 constexpr unsigned long RELAY_SETTLE_MS = 200, MOTOR_STOP_MS = 100;
-constexpr byte WINDOW_CLOSED_ANGLE = 0, WINDOW_OPEN_ANGLE = 90;
+constexpr byte WINDOW_CLOSED_ANGLE = 90, WINDOW_OPEN_ANGLE = 0;
 constexpr unsigned long WINDOW_MOVE_MS = 1000;
 Servo windowServo;
 unsigned long windowStarted;
@@ -37,7 +36,6 @@ DHT dht(DHT_PIN, DHT22);
 Adafruit_NeoPixel ring(PIXELS, RING, NEO_GRBW + NEO_KHZ800);
 const uint32_t blueColor = ring.Color(0, 0, 128, 0);
 const uint32_t redColor = ring.Color(128, 0, 0, 0);
-const uint32_t greenColor = ring.Color(0, 128, 0, 0);
 
 // VENT 세 상태는 PC에서 서로 다른 대사를 표시하지만 선택지는 같다.
 enum State {
@@ -64,12 +62,11 @@ bool raiseAC;
 void onA() { pressedA = true; }
 void onB() { pressedB = true; }
 
-// 송풍과 IDLE 단독 진단은 같은 정방향 구동 순서를 사용한다.
+// 제2장 클리어 이후 송풍팬을 정방향으로 구동한다.
 byte fanPwm = 0;
 bool chapter2Completed = false;
 byte finalAcLevel = 0;
-bool motorTestActive = false;
-enum MotorPhase { MOTOR_IDLE, RELAY_SETTLING, FAN_STARTING, MOTOR_RUNNING, FAN_HOLD, MOTOR_STOPPING };
+enum MotorPhase { MOTOR_IDLE, RELAY_SETTLING, FAN_STARTING, FAN_HOLD, MOTOR_STOPPING };
 MotorPhase motorPhase = MOTOR_IDLE;
 unsigned long motorPhaseStart;
 
@@ -88,7 +85,6 @@ void stopDrive() {
 void resetMotor() {
   stopDrive();
   setRelay(false);
-  motorTestActive = false;
   motorPhase = MOTOR_IDLE;
 }
 
@@ -114,32 +110,19 @@ void reportDrivePins() {
   Serial.println(digitalRead(MOTOR_AIN2) ? F("<AIN2,HIGH>") : F("<AIN2,LOW>"));
 }
 
-void reportDrive(byte pwm) {
-  reportDrivePins();
-  Serial.print(F("<PWM,"));
-  Serial.print(pwm);
-  Serial.println('>');
-}
-
 void reportRelayPin() {
   Serial.println(digitalRead(RELAY_PIN) ? F("<RELAY_PIN,HIGH>") : F("<RELAY_PIN,LOW>"));
 }
 
-// 게임 구동은 제2장 성공 후에만 허가하고 단독 진단은 IDLE로 한정한다.
-bool motorAllowed(bool diagnostic) {
-  if (diagnostic) return state == IDLE;
+// 게임 구동은 제2장 성공 후에만 허가한다.
+bool motorAllowed() {
   return chapter2Completed && state != IDLE && state != FINISHED &&
          finalAcLevel >= 1 && finalAcLevel <= PIXELS;
 }
 
-void startMotor(bool diagnostic) {
-  if (motorPhase != MOTOR_IDLE || !motorAllowed(diagnostic)) return;
-  motorTestActive = diagnostic;
+void startMotor() {
+  if (motorPhase != MOTOR_IDLE || !motorAllowed()) return;
   stopDrive();
-  if (state == IDLE) {
-    Serial.println(RELAY_ACTIVE_LOW ? F("<RELAY_POLARITY,ACTIVE_LOW>") : F("<RELAY_POLARITY,ACTIVE_HIGH>"));
-    reportDrive(0);
-  }
   setRelay(true);
   motorPhase = RELAY_SETTLING;
   motorPhaseStart = millis();
@@ -152,12 +135,7 @@ void stopMotor() {
   stopDrive();
   motorPhase = MOTOR_STOPPING;
   motorPhaseStart = millis();
-  if (state == IDLE) {
-    Serial.println(F("<MOTOR,STOP>"));
-    reportDrive(0);
-  } else {
-    Serial.println(F("<FAN,OFF>"));
-  }
+  Serial.println(F("<FAN,OFF>"));
 }
 
 void showRingLevel(int ledCount);
@@ -174,7 +152,7 @@ void applyFanLevel() {
 void updateMotor() {
   // 릴레이 안정화 이후에도 구동 허가를 재확인한다. 정상 정지 대기는 유지한다.
   if (motorPhase != MOTOR_IDLE && motorPhase != MOTOR_STOPPING &&
-      !motorAllowed(motorTestActive)) {
+      !motorAllowed()) {
     resetMotor();
     return;
   }
@@ -185,17 +163,12 @@ void updateMotor() {
       digitalWrite(MOTOR_AIN1, HIGH);
       digitalWrite(MOTOR_AIN2, LOW);
       digitalWrite(MOTOR_STBY, HIGH);
-      fanPwm = state == IDLE ? MOTOR_TEST_PWM : FAN_START_PWM;
+      fanPwm = FAN_START_PWM;
       analogWrite(MOTOR_PWMA, fanPwm);
-      motorPhase = state == IDLE ? MOTOR_RUNNING : FAN_STARTING;
+      motorPhase = FAN_STARTING;
       motorPhaseStart = millis();
-      if (state == IDLE) {
-        reportDrive(fanPwm);
-        Serial.println(F("<MOTOR,START>"));
-      } else {
-        reportDrivePins();
-        Serial.println(F("<FAN,ON>"));
-      }
+      reportDrivePins();
+      Serial.println(F("<FAN,ON>"));
       break;
     case FAN_STARTING:
       if (elapsed < FAN_START_MS) return;
@@ -204,16 +177,11 @@ void updateMotor() {
       showRingLevel(finalAcLevel);
       Serial.println(F("<FAN,HOLD>"));
       break;
-    case MOTOR_RUNNING:
-      if (state == IDLE && elapsed >= MOTOR_TEST_MS) stopMotor();
-      break;
     case MOTOR_STOPPING:
       if (elapsed < MOTOR_STOP_MS) return;
       setRelay(false);
       motorPhase = MOTOR_IDLE;
-      motorTestActive = false;
       Serial.println(F("<RELAY,OFF>"));
-      if (state == IDLE) reportRelayPin();
       if (state == FINISHED) playEnding();
       break;
     case FAN_HOLD: break;
@@ -430,25 +398,11 @@ void printTitle() {
   Serial.println(F("================================"));
 }
 
-// IDLE 색상 진단은 게임 레벨이나 밝기를 변경하지 않는다.
-bool runPixelTest(const char *cmd) {
-  if (state != IDLE) return false;
-  if (!strcmp(cmd, "PIXEL_TEST")) {
-    showRingLevel(PIXELS);  // 실제 게임과 동일한 분할 점등 경로
-    return true;
-  }
-  if (!strcmp(cmd, "PIXEL_RED")) ring.fill(redColor);
-  else if (!strcmp(cmd, "PIXEL_GREEN")) ring.fill(greenColor);
-  else if (!strcmp(cmd, "PIXEL_BLUE")) ring.fill(blueColor);
-  else if (!strcmp(cmd, "PIXEL_OFF")) ring.clear();
-  else return false;
-  ring.show();
-  return true;
-}
-
 // 버튼 1과 UART 명령 모두 기상나팔을 한 번만 시작한다.
 void startGame() {
-  // 테스트 색상이 제1장에 남지 않도록 소등한다.
+  windowServo.write(WINDOW_CLOSED_ANGLE);
+  windowOpen = false;
+  // 게임 시작 시 링을 소등한다.
   ring.clear();
   ring.show();
   enter(WAKE);
@@ -476,20 +430,14 @@ void resetGame(bool acknowledge = false) {
 
 // 진행 중 START를 다시 받아도 현재 진행 상황을 유지한다.
 void command(const char *cmd) {
-  if (!strcmp(cmd, "MOTOR_TEST") && state == IDLE && motorPhase == MOTOR_IDLE) {
-    startMotor(true);  // IDLE 전용 MOTOR_TEST
-  } else if (!strcmp(cmd, "START") && state == IDLE && motorPhase == MOTOR_IDLE) {
-    Serial.println(F("<ACK,START>"));
-    startGame();
-  } else if (!strcmp(cmd, "RESET")) {
+  if (!strcmp(cmd, "RESET")) {
     resetGame(true);
   } else if (!strcmp(cmd, "STATUS")) {
     reportState();
     if (windowOpen) Serial.println(F("<WINDOW,OPEN>"));
-  } else if (runPixelTest(cmd)) {
-    Serial.print(F("<ACK,"));
-    Serial.print(cmd);
-    Serial.println('>');
+  } else if (!strcmp(cmd, "START") && state == IDLE && motorPhase == MOTOR_IDLE) {
+    Serial.println(F("<ACK,START>"));
+    startGame();
   } else {
     Serial.println(F("<ERR,INVALID_CMD>"));
   }
@@ -497,7 +445,7 @@ void command(const char *cmd) {
 
 // 프레임 밖의 CR/LF 등은 무시한다. 초과한 프레임은 부분 명령으로 실행하지 않는다.
 void readSerial() {
-  static char buf[sizeof("PIXEL_GREEN")];  // 가장 긴 명령 11자와 널 문자
+  static char buf[12];  // 기존과 동일하게 명령 11자와 널 문자를 수용한다.
   static byte len = 0;
   static bool receiving = false, invalid = false;
   while (Serial.available()) {
@@ -739,7 +687,7 @@ void adjustAC() {
     enter(CHAPTER2_CLEAR);
     chapter2ClearedAt = millis();
     chapter2Completed = true;
-    startMotor(false);
+    startMotor();
   }
 }
 
