@@ -18,3 +18,8 @@ desktop.ini
 # ---- 기타 ----
 *.swp
 *.bak
+
+# Python
+.venv/
+__pycache__/
+*.pyc
